@@ -14,13 +14,20 @@ import numpy as np
 from surgery_analysis_process import OCRProcessor
 from tools.install_ocr_bundle import install
 from utils.ocr_runtime import (
+    cde_needs_detector_fallback,
     decode_scene,
     file_sha256,
+    has_multi_value_layout,
+    is_visibly_blank_panel,
     load_bundle,
+    machine12_numeric_valid,
+    paddle_crop_input,
     resolve_ocr_profile,
     scalar_valid,
     scene_input,
+    split_multi_value_boxes,
     ConservativeEasyOCR,
+    Machine12ONNXOCR,
     SingleNumericEasyOCR,
     SceneNumericOCR,
     configured_machine_id,
@@ -357,7 +364,7 @@ class BundleTests(unittest.TestCase):
                     machine, default_ocr_profile()
                 )
                 self.assertEqual(profile, "enhanced")
-                self.assertEqual(manifest["machine12_route"], "single_numeric")
+                self.assertEqual(manifest["machine12_route"], "onnx_numeric")
             with tempfile.TemporaryDirectory() as missing:
                 with self.assertRaises(FileNotFoundError):
                     resolve_ocr_profile(1, default_ocr_profile(), missing)
@@ -600,6 +607,348 @@ class BundleTests(unittest.TestCase):
             ],
         )
 
+    def test_multi_value_layout_gate_separates_2d_setting_panels_from_single_numbers(
+        self,
+    ):
+        single = np.zeros((72, 196), dtype=np.uint8)
+        single[18:56, 74:82] = 255  # first '1'
+        single[18:56, 98:106] = 255  # second '1' (16 px gap, aligned baseline)
+        self.assertFalse(has_multi_value_layout(single))
+
+        negative = np.zeros((72, 196), dtype=np.uint8)
+        negative[34:39, 58:70] = 255  # minus sign
+        negative[18:56, 76:96] = 255
+        negative[18:56, 102:122] = 255
+        self.assertFalse(has_multi_value_layout(negative))
+
+        ramp_two = np.zeros((66, 153), dtype=np.uint8)
+        ramp_two[44:62, 6:18] = 255  # bottom-left '0'
+        ramp_two[6:24, 96:118] = 255  # top-right '60'
+        self.assertTrue(has_multi_value_layout(ramp_two))
+
+        trapezoid_three = np.zeros((75, 196), dtype=np.uint8)
+        trapezoid_three[48:68, 8:52] = 255  # bottom-left '350'
+        trapezoid_three[14:34, 58:106] = (
+            255  # top-center '700+' (small x-gap, large y-jump)
+        )
+        trapezoid_three[48:68, 128:176] = 255  # bottom-right '600'
+        self.assertTrue(has_multi_value_layout(trapezoid_three))
+
+    def test_single_numeric_enables_craft_for_multi_value_panels_and_cde_fallback(self):
+        runtime = SingleNumericEasyOCR.__new__(SingleNumericEasyOCR)
+        runtime.lock = threading.RLock()
+        runtime.baseline, runtime.candidate = object(), object()
+        runtime.reader = SimpleNamespace(
+            reader=SimpleNamespace(recognizer=runtime.baseline), skip_detector=False
+        )
+        calls = []
+
+        def fake_read(image, allowlist):
+            calls.append(
+                (runtime.reader.reader.recognizer, runtime.reader.skip_detector)
+            )
+            if len(calls) == 1:
+                return "28 36", 0.96
+            if len(calls) == 2:
+                return "10.8", 0.99
+            return "10.82", 0.95
+
+        runtime._read = fake_read
+
+        panel = np.zeros((72, 196), dtype=np.uint8)
+        panel[46:66, 8:36] = 255
+        panel[8:28, 140:172] = 255
+        self.assertEqual(runtime.recognize_region(panel, "region2"), ("28 36", 0.96))
+
+        cde = np.full((28, 95), 255, dtype=np.uint8)
+        cde[4:24, 8:88] = 0
+        self.assertTrue(cde_needs_detector_fallback(cde, "10.8"))
+        self.assertFalse(cde_needs_detector_fallback(cde, "0.00"))
+        self.assertFalse(cde_needs_detector_fallback(np.zeros((28, 95), np.uint8), ""))
+        self.assertEqual(runtime.recognize_region(cde, "region6"), ("10.82", 0.95))
+
+        self.assertEqual(
+            calls,
+            [
+                (runtime.candidate, False),  # multi-value panel uses CRAFT + candidate
+                (runtime.candidate, True),  # CDE starts with fast whole-ROI
+                (
+                    runtime.candidate,
+                    False,
+                ),  # truncated '10.8' falls back to CRAFT + candidate
+            ],
+        )
+        self.assertIs(runtime.reader.reader.recognizer, runtime.baseline)
+        self.assertFalse(runtime.reader.skip_detector)
+
+    def test_single_numeric_rejects_malformed_transition_strings_into_review_decision(
+        self,
+    ):
+        runtime = SingleNumericEasyOCR.__new__(SingleNumericEasyOCR)
+        runtime.lock = threading.RLock()
+        runtime.baseline, runtime.candidate = object(), object()
+        runtime.reader = SimpleNamespace(
+            reader=SimpleNamespace(recognizer=runtime.baseline), skip_detector=False
+        )
+        for text, region in [
+            ("0", "region1"),
+            ("-35", "region2"),
+            ("350 700+ 600", "region3"),
+            ("10.82", "region6"),
+        ]:
+            self.assertTrue(machine12_numeric_valid(text, region))
+        for bad, region in [
+            ("--10", "region2"),
+            ("00", "region1"),
+            ("35-", "region2"),
+            ("10.8", "region6"),
+            ("1..42", "region6"),
+            ("042", "region6"),
+        ]:
+            self.assertFalse(machine12_numeric_valid(bad, region))
+
+        cde = np.full((28, 95), 255, dtype=np.uint8)
+        cde[4:24, 8:88] = 0
+        self.assertFalse(is_visibly_blank_panel(cde, "region6"))
+        self.assertTrue(
+            is_visibly_blank_panel(np.zeros((72, 196), np.uint8), "region5")
+        )
+
+        runtime._read = Mock(side_effect=[("1..42", 0.91), ("1..42", 0.88)])
+        out, conf = runtime.recognize_region(cde, "region6")
+        self.assertEqual(runtime._read.call_count, 2)
+        self.assertEqual((out, conf), ("", 0.91))
+        self.assertTrue(runtime.last_decision["needs_review"])
+        self.assertEqual(runtime.last_decision["raw_text"], "1..42")
+        self.assertEqual(runtime.last_decision["reason"], "invalid_format")
+
+    def test_stage_latching_keeps_ultrasound_active_after_banner_fades_and_until_next_stage(
+        self,
+    ):
+        class FakeNumeric:
+            last_decision = {}
+            last_call_count = 1
+
+            def recognize_region(self, image, region, allowlist):
+                return ("38" if image.any() else "25 60"), 0.98
+
+        with tempfile.TemporaryDirectory() as folder:
+            hdr_dir = Path(folder)
+            import cv2
+
+            tmpl = np.zeros((20, 40), dtype=np.uint8)
+            tmpl[4:16, 6:34] = 255
+            cv2.imwrite(str(hdr_dir / "region5.png"), tmpl)
+
+            processor = OCRProcessor(
+                {"region5": [1, 2, 15, 18, 19, 22, 25]},
+                {"region5": [0, 0, 40, 20]},
+                {},
+                header_template_dir=hdr_dir,
+                ocr_runtime=FakeNumeric(),
+                exact_cache_regions=["region5"],
+                latch_stage=True,
+                emit_blank_deactivate=True,
+            )
+            with (
+                patch(
+                    "surgery_analysis_process.binarize",
+                    side_effect=lambda img: img[:, :, 0],
+                ),
+                patch("surgery_analysis_process.is_single_digit", return_value=False),
+            ):
+                f0 = np.zeros((60, 80, 3), np.uint8)
+                f0[0:20, 0:40] = tmpl[:, :, None]
+                # Frame 0: mid-surgery clip before any banner (pattern_id=None), header visible -> active!
+                processor.process_frame(
+                    f0, 0, {"region5": [0, 20, 80, 60]}, {"STAGE": {"pattern_id": None}}
+                )
+                # Frame 1: Chop (19) banner appears
+                f1 = f0.copy()
+                f1[25:55, 10:60] = 255
+                processor.process_frame(
+                    f1, 1, {"region5": [0, 20, 80, 60]}, {"STAGE": {"pattern_id": 19}}
+                )
+                # Frame 2: Banner fades out (pattern_id=None) -> stays active via latched Chop (19)!
+                f2 = f0.copy()
+                processor.process_frame(
+                    f2, 2, {"region5": [0, 20, 80, 60]}, {"STAGE": {"pattern_id": None}}
+                )
+                # Frame 3: Cortex (24) banner appears -> non-phaco stage deactivates region5!
+                processor.process_frame(
+                    f2, 3, {"region5": [0, 20, 80, 60]}, {"STAGE": {"pattern_id": 24}}
+                )
+
+            self.assertEqual(
+                [
+                    (g["source_frame"], g["ocr_text"])
+                    for g in processor.multi_digit_groups["region5"]
+                ],
+                [(0, "25 60"), (1, "38"), (2, "25 60")],
+            )
+            self.assertEqual(
+                [
+                    (d["frame"], d["type"])
+                    for d in processor.single_digit_results["region5"]
+                ],
+                [(3, "deactivate")],
+            )
+
+    def test_fine_region6_threshold_catches_single_decimal_step_without_changing_region1(
+        self,
+    ):
+        calls = []
+
+        class FakeNumeric:
+            last_decision = {}
+            last_call_count = 1
+
+            def recognize_region(self, image, region, allowlist):
+                calls.append(region)
+                return ("3.22" if image[10, 10] else "3.20"), 0.99
+
+        processor = OCRProcessor(
+            {},
+            {},
+            {},
+            ocr_runtime=FakeNumeric(),
+            exact_cache_regions=["region1", "region6"],
+            exact_change_regions=[],
+            region_diff_thresholds={"region6": 0.002},
+        )
+        with (
+            patch(
+                "surgery_analysis_process.binarize",
+                side_effect=lambda img: img[:, :, 0],
+            ),
+            patch("surgery_analysis_process.is_single_digit", return_value=False),
+        ):
+            base = np.zeros((28, 95, 3), np.uint8)
+            processor.process_frame(
+                base, 0, {"region1": [0, 0, 95, 28], "region6": [0, 0, 95, 28]}
+            )
+            # Change 10 pixels out of 2,660 (diff = 0.00376: >= 0.002 for region6, < 0.01 for region1)
+            step = base.copy()
+            step[10, 10:20] = 255
+            processor.process_frame(
+                step, 1, {"region1": [0, 0, 95, 28], "region6": [0, 0, 95, 28]}
+            )
+        self.assertEqual(calls, ["region1", "region6", "region6"])
+        self.assertEqual(
+            [g["ocr_text"] for g in processor.multi_digit_groups["region6"]],
+            ["3.20", "3.22"],
+        )
+
+    def test_blank_panel_emits_deactivate_and_allows_same_value_reappearance_on_machine12(
+        self,
+    ):
+        class FakeNumeric:
+            last_decision = {}
+            last_call_count = 1
+
+            def recognize_region(self, image, region, allowlist):
+                return ("38" if image.any() else ""), 0.99
+
+        processor = OCRProcessor(
+            {},
+            {},
+            {},
+            ocr_runtime=FakeNumeric(),
+            exact_cache_regions=["region5"],
+            emit_blank_deactivate=True,
+        )
+        with (
+            patch(
+                "surgery_analysis_process.binarize",
+                side_effect=lambda img: img[:, :, 0],
+            ),
+            patch("surgery_analysis_process.is_single_digit", return_value=False),
+        ):
+            lit = np.zeros((32, 64, 3), np.uint8)
+            lit[6:26, 12:36] = 255
+            dark = np.zeros((32, 64, 3), np.uint8)
+            for idx, frame in enumerate([lit, dark, lit]):
+                processor.process_frame(frame, idx, {"region5": [0, 0, 64, 32]})
+        self.assertEqual(
+            [g["source_frame"] for g in processor.multi_digit_groups["region5"]],
+            [0, 2],
+        )
+        self.assertEqual(
+            [
+                (d["frame"], d["type"])
+                for d in processor.single_digit_results["region5"]
+            ],
+            [(1, "deactivate")],
+        )
+
+    def test_transition_invalid_format_logs_review_without_false_deactivate_or_lost_next_frame(
+        self,
+    ):
+        seq = iter(
+            [
+                ("2.46", 0.98, {}),
+                (
+                    "",
+                    0.85,
+                    {
+                        "source": "single_invalid_format",
+                        "raw_text": "2.4",
+                        "needs_review": True,
+                        "reason": "invalid_format",
+                    },
+                ),
+                ("2.51", 0.97, {}),
+            ]
+        )
+
+        class FakeNumeric:
+            last_call_count = 1
+
+            def __init__(self):
+                self.last_decision = {}
+
+            def recognize_region(self, image, region, allowlist):
+                text, conf, dec = next(seq)
+                self.last_decision = dec
+                return text, conf
+
+        processor = OCRProcessor(
+            {},
+            {},
+            {},
+            ocr_runtime=FakeNumeric(),
+            exact_cache_regions=["region6"],
+            region_diff_thresholds={"region6": 0.002},
+            emit_blank_deactivate=True,
+        )
+        with (
+            patch(
+                "surgery_analysis_process.binarize",
+                side_effect=lambda img: img[:, :, 0],
+            ),
+            patch("surgery_analysis_process.is_single_digit", return_value=False),
+        ):
+            f0 = np.zeros((28, 95, 3), np.uint8)
+            f1 = f0.copy()
+            f1[4:14, 10:20] = 255  # 100 px diff vs f0 -> triggers (rejected '2.4')
+            f2 = f1.copy()
+            f2[4, 20:22] = (
+                255  # Only 2 px diff vs f1 (< 0.002), but 102 px vs f0 -> STILL triggers!
+            )
+            for idx, frame in enumerate([f0, f1, f2]):
+                processor.process_frame(frame, idx, {"region6": [0, 0, 95, 28]})
+
+        self.assertEqual(
+            [
+                (g["source_frame"], g["ocr_text"])
+                for g in processor.multi_digit_groups["region6"]
+            ],
+            [(0, "2.46"), (2, "2.51")],
+        )
+        self.assertEqual(processor.single_digit_results["region6"], [])
+        self.assertEqual(len(processor.review_results), 1)
+        self.assertEqual(processor.review_results[0]["raw_text"], "2.4")
+
     def bundle(self, root):
         (root / "weights.pth").write_bytes(b"fixture")
         manifest = {
@@ -670,6 +1019,259 @@ class BundleTests(unittest.TestCase):
             second = install(source, root / "installed")
             self.assertEqual(first, second)
             self.assertEqual(len(list((root / "installed").glob("*.pth"))), 1)
+
+    def test_split_multi_value_boxes_sorts_staggered_2d_panels_left_to_right(self):
+        trapezoid = np.zeros((75, 196), dtype=np.uint8)
+        trapezoid[48:68, 8:50] = 255  # bottom-left '350'
+        trapezoid[14:34, 58:96] = 255  # top-center '700'
+        trapezoid[19:29, 100:110] = 255  # top-center '+' merged with '700'
+        trapezoid[48:68, 132:178] = 255  # bottom-right '600'
+        boxes = split_multi_value_boxes(trapezoid)
+        self.assertEqual(len(boxes), 3)
+        self.assertLess(boxes[0][0], boxes[1][0])
+        self.assertLess(boxes[1][0], boxes[2][0])
+        self.assertGreaterEqual(boxes[1][2], 110)
+
+        negative = np.zeros((72, 196), dtype=np.uint8)
+        negative[34:39, 58:70] = 255
+        negative[18:56, 76:96] = 255
+        negative[18:56, 102:122] = 255
+        neg_boxes = split_multi_value_boxes(negative)
+        self.assertEqual(len(neg_boxes), 1)
+        self.assertLessEqual(neg_boxes[0][0], 58)
+        self.assertGreaterEqual(neg_boxes[0][2], 122)
+
+    def test_machine12_onnx_batches_multi_value_rgb_crops_and_lazily_falls_back_for_bss(
+        self,
+    ):
+        chars = "+-0123456789. "
+
+        def encode_token(token):
+            steps = [0]
+            for ch in token:
+                steps.extend([chars.index(ch) + 1, 0])
+            probs = np.zeros((max(len(steps), 12), len(chars) + 1), dtype=np.float32)
+            for idx, cls_id in enumerate(steps):
+                probs[idx, cls_id] = 0.99
+            for idx in range(len(steps), probs.shape[0]):
+                probs[idx, 0] = 0.99
+            return probs
+
+        runtime = Machine12ONNXOCR.__new__(Machine12ONNXOCR)
+        runtime.lock = threading.RLock()
+        runtime.characters = chars
+        runtime.model = None
+        runtime._bss_reader = None
+        runtime.device = "cpu"
+        runtime.inference_batches = 0
+        runtime.last_call_count = 0
+        runtime.last_decision = {}
+        runtime.input_name = "x"
+        batch_shapes = []
+
+        def fake_run(_outs, feed):
+            arr = feed["x"]
+            batch_shapes.append(arr.shape)
+            if arr.shape[0] == 3:
+                return [
+                    np.stack(
+                        [encode_token("350"), encode_token("700+"), encode_token("600")]
+                    )
+                ]
+            return [encode_token("1..42")[None, ...]]
+
+        runtime.session = SimpleNamespace(run=fake_run)
+        runtime._read_bss_fallback = Mock(return_value=("85", 0.93))
+
+        panel_bgr = np.zeros((75, 196, 3), dtype=np.uint8)
+        panel_bgr[48:68, 8:50] = 255
+        panel_bgr[14:34, 58:110] = 255
+        panel_bgr[48:68, 132:178] = 255
+        text, conf = runtime.recognize_region(panel_bgr, "region3")
+        self.assertEqual(text, "350 700+ 600")
+        self.assertGreater(conf, 0.95)
+        self.assertEqual(batch_shapes, [(3, 3, 48, 320)])
+        self.assertIsNone(runtime._bss_reader)
+
+        # Blank panel short-circuits before ONNX session run
+        blank_bgr = np.zeros((72, 196, 3), dtype=np.uint8)
+        self.assertEqual(runtime.recognize_region(blank_bgr, "region5"), ("", 1.0))
+        self.assertEqual(len(batch_shapes), 1)
+
+        # Invalid transition string diverts to review decision
+        cde_bgr = np.full((28, 95, 3), 255, dtype=np.uint8)
+        cde_bgr[4:24, 8:88] = 0
+        self.assertEqual(runtime.recognize_region(cde_bgr, "region6")[0], "")
+        self.assertTrue(runtime.last_decision["needs_review"])
+        self.assertEqual(runtime.last_decision["raw_text"], "1..42")
+
+        # BSS region7 delegates exclusively to lazy fallback reader
+        self.assertEqual(runtime.recognize_region(panel_bgr, "region7"), ("85", 0.93))
+        runtime._read_bss_fallback.assert_called_once()
+
+    def test_ocr_processor_passes_rgb_crop_when_runtime_declares_uses_rgb_crop(self):
+        seen = []
+
+        class FakeRGBONNX:
+            uses_rgb_crop = True
+            accepts_binary_mask = True
+            handles_retries = True
+            last_decision = {}
+            last_call_count = 1
+
+            def recognize_region(self, image, region, allowlist, binary_mask=None):
+                seen.append((region, image.ndim, binary_mask is not None))
+                return "24", 0.99
+
+        processor = OCRProcessor(
+            {},
+            {},
+            {},
+            ocr_runtime=FakeRGBONNX(),
+            exact_cache_regions=["region2"],
+        )
+        with (
+            patch(
+                "surgery_analysis_process.binarize",
+                side_effect=lambda img: img[:, :, 0],
+            ),
+            patch("surgery_analysis_process.is_single_digit", return_value=False),
+        ):
+            frame = np.zeros((40, 80, 3), dtype=np.uint8)
+            frame[8:32, 16:64] = (40, 180, 255)
+            processor.process_frame(
+                frame, 0, {"region2": [0, 0, 80, 40], "region7": [0, 0, 80, 40]}
+            )
+        self.assertEqual(paddle_crop_input(frame).shape, (3, 48, 320))
+        self.assertEqual(seen, [("region2", 3, True), ("region7", 2, True)])
+
+    def test_onnx_numeric_bundle_schema_and_build_tool(self):
+        from tools import build_ocr_bundle
+
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            m3_src = root / "m3_bundle"
+            m3_src.mkdir()
+            (m3_src / "m3.onnx").write_bytes(b"m3-onnx")
+            m3_manifest = {
+                "schema_version": 2,
+                "version": "prev",
+                "scene_characters": "+-0123456789. ",
+                "machine12_route": "onnx_numeric",
+                "artifacts": {
+                    "machine12_onnx": {
+                        "file": "m3.onnx",
+                        "sha256": file_sha256(m3_src / "m3.onnx"),
+                    },
+                    "machine3_onnx": {
+                        "file": "m3.onnx",
+                        "sha256": file_sha256(m3_src / "m3.onnx"),
+                    },
+                },
+                "machine3_training_samples": 428,
+            }
+            (m3_src / "manifest.json").write_text(
+                json.dumps(m3_manifest), encoding="utf-8"
+            )
+            m12_onnx = root / "tiny.onnx"
+            m12_onnx.write_bytes(b"m12-onnx")
+            ev = root / "evidence.json"
+            ev.write_text("{}", encoding="utf-8")
+            built = root / "built"
+            build_ocr_bundle.main(
+                [
+                    "--machine12-weights",
+                    str(m12_onnx),
+                    "--machine12-route",
+                    "onnx_numeric",
+                    "--machine12-evidence",
+                    str(ev),
+                    "--machine3-bundle",
+                    str(m3_src),
+                    "--version",
+                    "test.onnx.1",
+                    "--output",
+                    str(built),
+                ]
+            )
+            profile, _, loaded = resolve_ocr_profile(1, "enhanced", built)
+            self.assertEqual(profile, "enhanced")
+            self.assertEqual(loaded["machine12_route"], "onnx_numeric")
+            self.assertIn("machine12_onnx", loaded["artifacts"])
+            self.assertNotIn("machine12", loaded["artifacts"])
+
+    def test_prescan_machine_type_and_dark_bss_short_circuit(self):
+        import run_pipeline as pipeline
+
+        class FakeProbeCap:
+            def __init__(self):
+                self.pos = 0
+                self.reads = 0
+
+            def isOpened(self):
+                return True
+
+            def get(self, _prop):
+                return 10000
+
+            def set(self, _prop, val):
+                self.pos = int(val)
+
+            def read(self):
+                self.reads += 1
+                frm = np.full(
+                    (10, 10, 3), 255 if 4400 <= self.pos <= 4600 else 0, np.uint8
+                )
+                self.pos += 1
+                return True, frm
+
+            def release(self):
+                pass
+
+        class FakeDetector:
+            anchors = [{"machine_id": 2}]
+            consecutive_votes = 5
+            _streak = 0
+
+            def reset(self):
+                self._streak = 0
+
+            def update(self, frm):
+                if frm[0, 0, 0] == 255:
+                    self._streak += 1
+                    return 2 if self._streak >= 5 else None
+                self._streak = 0
+                return None
+
+        fake_cap = FakeProbeCap()
+        det = FakeDetector()
+        with (
+            tempfile.TemporaryDirectory() as folder,
+            patch.object(pipeline.cv2, "VideoCapture", return_value=fake_cap),
+        ):
+            vid = Path(folder) / "unmapped.mp4"
+            vid.write_bytes(b"mp4")
+            self.assertEqual(pipeline._prescan_machine_type(vid, det), 2)
+            self.assertLessEqual(fake_cap.reads, 8)
+            self.assertEqual(det._streak, 0)
+
+        runtime = Machine12ONNXOCR.__new__(Machine12ONNXOCR)
+        runtime._bss_reader = None
+        runtime._bss_lock = threading.Lock()
+        runtime.device = "cpu"
+        runtime.last_call_count = 0
+        fake_bss = Mock()
+        fake_bss.recognize.return_value = ("100", 0.96)
+        runtime._ensure_bss_reader = Mock(return_value=fake_bss)
+
+        dark_bss = np.zeros((26, 59), dtype=np.uint8)
+        self.assertEqual(runtime._read_bss_fallback(dark_bss, None), ("", 1.0))
+        runtime._ensure_bss_reader.assert_not_called()
+
+        lit_bss = np.zeros((26, 59), dtype=np.uint8)
+        lit_bss[4:20, 10:30] = 255
+        self.assertEqual(runtime._read_bss_fallback(lit_bss, None), ("100", 0.96))
+        runtime._ensure_bss_reader.assert_called_once()
 
 
 class ScalarAndTrainingTests(unittest.TestCase):

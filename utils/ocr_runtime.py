@@ -51,12 +51,19 @@ def load_bundle(path=None):
     if version == 2 and data.get("machine12_route") not in {
         "conservative",
         "single_numeric",
+        "onnx_numeric",
     }:
         raise ValueError("Unsupported machine12_route in OCR bundle")
     if version == 1 and data.get("machine12_route", "conservative") != "conservative":
         raise ValueError("Unsupported machine12_route in OCR bundle")
     for name, entry in data["artifacts"].items():
-        if name not in {"machine12", "machine3_onnx", "machine3_torchscript"}:
+        if name not in {
+            "machine12",
+            "machine12_onnx",
+            "machine12_torchscript",
+            "machine3_onnx",
+            "machine3_torchscript",
+        }:
             raise ValueError(f"Unsupported OCR bundle artifact key: {name}")
         if re.fullmatch(r"[0-9a-f]{64}", entry.get("sha256", "")) is None:
             raise ValueError(f"Invalid OCR artifact SHA-256: {name}")
@@ -86,7 +93,13 @@ def resolve_ocr_profile(machine_id, profile="auto", bundle=None):
         raise FileNotFoundError(
             "Enhanced OCR bundle missing. Run: python tools/install_ocr_bundle.py --source BUNDLE_DIR"
         ) from error
-    required = "machine3_onnx" if str(machine_id) == "3" else "machine12"
+    required = (
+        "machine3_onnx"
+        if str(machine_id) == "3"
+        else "machine12_onnx"
+        if manifest.get("machine12_route") == "onnx_numeric"
+        else "machine12"
+    )
     if required not in manifest["artifacts"]:
         raise ValueError(f"OCR bundle lacks {required}")
     return "enhanced", root, manifest
@@ -303,6 +316,105 @@ class ConservativeEasyOCR:
                 self.reader.skip_detector = False
 
 
+def has_multi_value_layout(image):
+    """Detect 2D multi-number setting panels in dark-background ROIs (region1..5).
+
+    Single active readings sit on one horizontal baseline with tight inter-digit
+    gaps, whereas preset/ramp panels ('15 60', '28 36', '30 35 32', '350 700+ 600')
+    separate number groups horizontally or stagger them vertically across corners.
+    """
+    if image is None or not isinstance(image, np.ndarray) or image.size == 0:
+        return False
+    gray = cv2.cvtColor(image, cv2.COLOR_BGR2GRAY) if image.ndim == 3 else image
+    h, w = gray.shape[:2]
+    if h < 16 or w < 32:
+        return False
+    mask = (gray > 127).astype(np.uint8)
+    if int(mask.sum()) > int(0.55 * h * w):
+        return False
+    num, _labels, stats, centroids = cv2.connectedComponentsWithStats(
+        mask, connectivity=8
+    )
+    digit_comps = []
+    for i in range(1, num):
+        x, y, cw, ch, area = (int(stats[i, j]) for j in range(5))
+        if area < 18 or ch < 11 or cw < 2:
+            continue
+        if cw <= 2 and (x == 0 or x + cw >= w) and ch > 0.6 * h:
+            continue
+        if ch <= 11 and cw >= ch:
+            continue
+        digit_comps.append((x, y, cw, ch, float(centroids[i, 1])))
+    if len(digit_comps) < 2:
+        return False
+    digit_comps.sort(key=lambda c: c[0])
+    gap_limit = max(26, int(0.16 * w))
+    max_right = digit_comps[0][0] + digit_comps[0][2]
+    for comp in digit_comps[1:]:
+        if comp[0] - max_right >= gap_limit:
+            return True
+        max_right = max(max_right, comp[0] + comp[2])
+    ys = [c[4] for c in digit_comps]
+    heights = sorted(c[3] for c in digit_comps)
+    med_h = heights[len(heights) // 2]
+    return (max(ys) - min(ys)) >= max(12.0, 0.65 * med_h)
+
+
+_M12_TOKEN_RE = r"(?:0|-?[1-9]\d*|[1-9]\d*\+)"
+_M12_PANEL_RE = re.compile(rf"{_M12_TOKEN_RE}(?: {_M12_TOKEN_RE}){{0,2}}")
+_CDE_VALUE_RE = re.compile(r"(?:0|[1-9]\d*)\.\d{2}")
+
+
+def machine12_numeric_valid(text, region):
+    """Validate observed Machine-1/2 numeric display strings without inventing text."""
+    if text == "":
+        return True
+    if region == "region6":
+        return _CDE_VALUE_RE.fullmatch(text) is not None
+    if region in {"region1", "region2", "region3", "region4", "region5"}:
+        return _M12_PANEL_RE.fullmatch(text) is not None
+    return True
+
+
+def is_visibly_blank_panel(image, region):
+    """Return True when an ROI visibly contains no active digit strokes."""
+    if image is None or not isinstance(image, np.ndarray) or image.size == 0:
+        return True
+    gray = cv2.cvtColor(image, cv2.COLOR_BGR2GRAY) if image.ndim == 3 else image
+    h, w = gray.shape[:2]
+    if h < 8 or w < 8:
+        return int(np.count_nonzero(gray > 127)) == 0
+    if region == "region6":
+        white_ratio = float((gray > 127).mean())
+        dark_ratio = float((gray <= 127).mean())
+        return not (white_ratio >= 0.35 and dark_ratio >= 0.03)
+    mask = (gray > 127).astype(np.uint8)
+    if int(mask.sum()) > int(0.55 * h * w):
+        return True
+    num, _labels, stats, _centroids = cv2.connectedComponentsWithStats(
+        mask, connectivity=8
+    )
+    for i in range(1, num):
+        x, _y, cw, ch, area = (int(stats[i, j]) for j in range(5))
+        if cw <= 2 and (x == 0 or x + cw >= w) and ch > 0.6 * h:
+            continue
+        if area >= 18 and ch >= 12 and cw >= 2:
+            return False
+    return True
+
+
+def cde_needs_detector_fallback(image, text):
+    """Check whether a region6 whole-ROI read missed the X.XX format on a real panel."""
+    if text and machine12_numeric_valid(text, "region6"):
+        return False
+    if image is None or not isinstance(image, np.ndarray) or image.size == 0:
+        return False
+    gray = cv2.cvtColor(image, cv2.COLOR_BGR2GRAY) if image.ndim == 3 else image
+    white_ratio = float((gray > 127).mean())
+    dark_ratio = float((gray <= 127).mean())
+    return white_ratio >= 0.35 and dark_ratio >= 0.02
+
+
 class SingleNumericEasyOCR(ConservativeEasyOCR):
     """Run one recognizer per region. BSS retains its original recognition path."""
 
@@ -319,12 +431,342 @@ class SingleNumericEasyOCR(ConservativeEasyOCR):
             "region5",
             "region6",
         }
+        multi_box = region in {
+            "region1",
+            "region2",
+            "region3",
+            "region4",
+            "region5",
+        } and has_multi_value_layout(image)
         with self.lock:
             self.last_call_count = 0
-            self.reader.reader.recognizer = self.candidate if numeric else self.baseline
-            self.reader.skip_detector = numeric
             self.last_decision = {}
-            return self._read(image, allowlist)
+            try:
+                self.reader.reader.recognizer = (
+                    self.candidate if numeric else self.baseline
+                )
+                self.reader.skip_detector = numeric and not multi_box
+                text, confidence = self._read(image, allowlist)
+                if region == "region6" and cde_needs_detector_fallback(image, text):
+                    self.reader.skip_detector = False
+                    alt_text, alt_conf = self._read(image, allowlist)
+                    if alt_text and machine12_numeric_valid(alt_text, "region6"):
+                        text, confidence = alt_text, alt_conf
+                if numeric and text and not machine12_numeric_valid(text, region):
+                    self.last_decision = {
+                        "source": "single_invalid_format",
+                        "raw_text": text,
+                        "text": "",
+                        "confidence": confidence,
+                        "needs_review": True,
+                        "reason": "invalid_format",
+                    }
+                    return "", confidence
+                if numeric and not text and not is_visibly_blank_panel(image, region):
+                    self.last_decision = {
+                        "source": "single_blank_on_nonempty",
+                        "raw_text": "",
+                        "text": "",
+                        "confidence": confidence,
+                        "needs_review": True,
+                        "reason": "blank_on_nonempty_panel",
+                    }
+                    return "", confidence
+                return text, confidence
+            finally:
+                self.reader.reader.recognizer = self.baseline
+                self.reader.skip_detector = False
+
+
+def paddle_crop_input(image, height=48, width=320):
+    """Normalize a BGR or grayscale crop into a (3, 48, 320) float32 tensor."""
+    import math
+
+    if image is None or not isinstance(image, np.ndarray) or image.size == 0:
+        return np.zeros((3, height, width), dtype=np.float32)
+    bgr = cv2.cvtColor(image, cv2.COLOR_GRAY2BGR) if image.ndim == 2 else image
+    h, w = bgr.shape[:2]
+    if h <= 0 or w <= 0:
+        return np.zeros((3, height, width), dtype=np.float32)
+    resized_w = max(1, min(width, math.ceil(height * w / h)))
+    resized = cv2.resize(
+        bgr, (resized_w, height), interpolation=cv2.INTER_CUBIC
+    ).astype(np.float32)
+    resized = resized.transpose(2, 0, 1) / 127.5 - 1.0
+    out = np.zeros((3, height, width), dtype=np.float32)
+    out[:, :, :resized_w] = resized
+    return out
+
+
+def split_multi_value_boxes(binary_image):
+    """Cluster 2D connected components into left-to-right sub-boxes without CRAFT."""
+    gray = (
+        cv2.cvtColor(binary_image, cv2.COLOR_BGR2GRAY)
+        if binary_image.ndim == 3
+        else binary_image
+    )
+    h, w = gray.shape[:2]
+    mask = (gray > 127).astype(np.uint8)
+    num, _labels, stats, centroids = cv2.connectedComponentsWithStats(
+        mask, connectivity=8
+    )
+    comps = []
+    for i in range(1, num):
+        x, y, cw, ch, area = (int(stats[i, j]) for j in range(5))
+        if cw <= 2 and (x == 0 or x + cw >= w) and ch > 0.6 * h:
+            continue
+        is_digit_or_plus = area >= 14 and ch >= 9 and cw >= 2
+        is_minus = cw >= 5 and 2 <= ch <= 8 and area >= 10
+        if not (is_digit_or_plus or is_minus):
+            continue
+        comps.append([x, y, x + cw, y + ch, float(centroids[i, 1]), ch])
+    if len(comps) < 2:
+        return [(0, 0, w, h)]
+    comps.sort(key=lambda c: c[0])
+    gap_limit = max(14, int(0.08 * w))
+    clusters = []
+    for x1, y1, x2, y2, cy, ch in comps:
+        merged = False
+        for cl in clusters:
+            cx1, cy1, cx2, cy2, c_cy, c_max_h = cl
+            gap_x = max(0, x1 - cx2, cx1 - x2)
+            max_h = max(c_max_h, ch)
+            if gap_x <= gap_limit and abs(cy - c_cy) <= 0.58 * max_h:
+                cl[0] = min(cx1, x1)
+                cl[1] = min(cy1, y1)
+                cl[2] = max(cx2, x2)
+                cl[3] = max(cy2, y2)
+                cl[4] = (c_cy * c_max_h + cy * ch) / (c_max_h + ch)
+                cl[5] = max_h
+                merged = True
+                break
+        if not merged:
+            clusters.append([x1, y1, x2, y2, cy, ch])
+    changed = True
+    while changed:
+        changed = False
+        for i in range(len(clusters)):
+            for j in range(i + 1, len(clusters)):
+                a, b = clusters[i], clusters[j]
+                gap_x = max(0, b[0] - a[2], a[0] - b[2])
+                max_h = max(a[5], b[5])
+                if gap_x <= gap_limit and abs(a[4] - b[4]) <= 0.58 * max_h:
+                    a[0] = min(a[0], b[0])
+                    a[1] = min(a[1], b[1])
+                    a[2] = max(a[2], b[2])
+                    a[3] = max(a[3], b[3])
+                    a[4] = 0.5 * (a[4] + b[4])
+                    a[5] = max_h
+                    clusters.pop(j)
+                    changed = True
+                    break
+            if changed:
+                break
+    valid_clusters = [c for c in clusters if (c[3] - c[1]) >= 11] or clusters
+    valid_clusters.sort(key=lambda c: (c[0], c[1]))
+    pad_x, pad_y = 6, 5
+    return [
+        (
+            max(0, int(cx1) - pad_x),
+            max(0, int(cy1) - pad_y),
+            min(w, int(cx2) + pad_x),
+            min(h, int(cy2) + pad_y),
+        )
+        for cx1, cy1, cx2, cy2, _cy, _mh in valid_clusters
+    ]
+
+
+class Machine12ONNXOCR:
+    """Compact PP-OCRv6 RGB numeric recognizer for Machine 1/2 with left-to-right sub-box batching."""
+
+    handles_retries = True
+    uses_rgb_crop = True
+    accepts_binary_mask = True
+
+    def __init__(self, root, manifest, machine_id, device="cpu", preload_bss=False):
+        entry = manifest["artifacts"]["machine12_onnx"]
+        runtime_entry = entry
+        self.machine_id = machine_id
+        self.device = device
+        self.characters = manifest["scene_characters"]
+        self.engine = "onnxruntime-cpu"
+        self.model = None
+        self.session = None
+        self._bss_reader = None
+        self._bss_lock = threading.Lock()
+        self.inference_batches = 0
+        self.last_call_count = 0
+        self.last_decision = {}
+        self.lock = threading.RLock()
+        use_ts = (
+            device == "cuda"
+            and "machine12_torchscript" in manifest["artifacts"]
+            and os.environ.get("SURGERYOCR_M12_TORCHSCRIPT") == "1"
+        )
+        if use_ts:
+            import torch
+
+            self.model = torch.jit.load(
+                str(root / manifest["artifacts"]["machine12_torchscript"]["file"]),
+                map_location="cuda",
+            ).eval()
+            runtime_entry = manifest["artifacts"]["machine12_torchscript"]
+            self.engine = "torchscript-cuda"
+        else:
+            import onnxruntime as ort
+
+            options = ort.SessionOptions()
+            options.intra_op_num_threads = min(4, os.cpu_count() or 2)
+            options.inter_op_num_threads = 1
+            options.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_ALL
+            self.session = ort.InferenceSession(
+                str(root / entry["file"]),
+                sess_options=options,
+                providers=["CPUExecutionProvider"],
+            )
+            dictionary = self.session.get_modelmeta().custom_metadata_map[
+                "character"
+            ].splitlines() + [" "]
+            if "".join(dictionary) != self.characters:
+                raise ValueError(
+                    "Machine 1/2 ONNX dictionary differs from bundle manifest"
+                )
+            self.input_name = self.session.get_inputs()[0].name
+        if preload_bss:
+            threading.Thread(
+                target=self._ensure_bss_reader,
+                name="surgeryocr-bss-warmup",
+                daemon=True,
+            ).start()
+        self.provenance = {
+            "backend": f"ppocrv6-{self.engine}",
+            "bundle_version": manifest["version"],
+            "weights_sha256": runtime_entry["sha256"],
+            "onnx_sha256": entry["sha256"],
+            "device": device,
+        }
+
+    def _forward_batch(self, batch):
+        self.inference_batches += 1
+        if self.model is not None:
+            import torch
+
+            with torch.inference_mode():
+                probs = (
+                    self.model(torch.from_numpy(batch).to("cuda")).float().cpu().numpy()
+                )
+        else:
+            probs = self.session.run(None, {self.input_name: batch})[0]
+        if probs.ndim != 3 or probs.shape[-1] != len(self.characters) + 1:
+            raise ValueError("Unexpected Machine 1/2 ONNX output shape")
+        if not np.isfinite(probs).all():
+            raise RuntimeError("Non-finite Machine 1/2 ONNX probabilities")
+        return probs
+
+    def _ensure_bss_reader(self):
+        with self._bss_lock:
+            if self._bss_reader is None:
+                from models.OCR_interface.easyocr_model import EasyOCRModel
+
+                self._bss_reader = EasyOCRModel(
+                    gpu=self.device == "cuda",
+                    lang_list=["en"],
+                    quantize=False,
+                    confidence_threshold=0.5,
+                    debug_output=False,
+                )
+            return self._bss_reader
+
+    def _read_bss_fallback(self, image, allowlist):
+        from utils.cv_processing import binarize, trim_black_borders
+
+        b_img = binarize(image) if image.ndim == 3 else image
+        if int(np.count_nonzero(b_img > 127)) < 8:
+            self.last_call_count = 0
+            return "", 1.0
+        reader = self._ensure_bss_reader()
+        self.last_call_count = 1
+        text, conf = reader.recognize(b_img, allowlist=allowlist)
+        if not text:
+            trimmed = trim_black_borders(b_img, max_border=1)
+            if trimmed.size and trimmed.shape != b_img.shape:
+                self.last_call_count += 1
+                text, conf = reader.recognize(trimmed, allowlist=allowlist)
+        return text, float(conf)
+
+    def recognize_region(self, image, region, allowlist=None, binary_mask=None):
+        from utils.cv_processing import binarize
+
+        numeric = region in {
+            "region1",
+            "region2",
+            "region3",
+            "region4",
+            "region5",
+            "region6",
+        }
+        with self.lock:
+            self.last_call_count = 0
+            self.last_decision = {}
+            if image is None or not isinstance(image, np.ndarray) or image.size == 0:
+                return "", 0.0
+            if not numeric:
+                return self._read_bss_fallback(image, allowlist)
+            bmask = (
+                binary_mask
+                if binary_mask is not None
+                else (binarize(image) if image.ndim == 3 else image)
+            )
+            if region != "region6" and is_visibly_blank_panel(bmask, region):
+                return "", 1.0
+            if region != "region6" and has_multi_value_layout(bmask):
+                boxes = split_multi_value_boxes(bmask)
+                batch = np.stack(
+                    [
+                        paddle_crop_input(image[y1:y2, x1:x2])
+                        for (x1, y1, x2, y2) in boxes
+                    ],
+                    axis=0,
+                )
+                self.last_call_count = 1
+                probs = self._forward_batch(batch)
+                tokens, confs = [], []
+                for row_scores in probs:
+                    txt, cf = decode_scene(row_scores, self.characters)
+                    txt = txt.strip()
+                    if txt:
+                        tokens.append(txt)
+                        confs.append(cf)
+                text = " ".join(tokens)
+                confidence = float(np.mean(confs)) if confs else 0.0
+            else:
+                batch = paddle_crop_input(image)[None, ...]
+                self.last_call_count = 1
+                probs = self._forward_batch(batch)[0]
+                text, confidence = decode_scene(probs, self.characters)
+                text = text.strip()
+
+            if text and not machine12_numeric_valid(text, region):
+                self.last_decision = {
+                    "source": "onnx_invalid_format",
+                    "raw_text": text,
+                    "text": "",
+                    "confidence": confidence,
+                    "needs_review": True,
+                    "reason": "invalid_format",
+                }
+                return "", confidence
+            if not text and not is_visibly_blank_panel(bmask, region):
+                self.last_decision = {
+                    "source": "onnx_blank_on_nonempty",
+                    "raw_text": "",
+                    "text": "",
+                    "confidence": confidence,
+                    "needs_review": True,
+                    "reason": "blank_on_nonempty_panel",
+                }
+                return "", confidence
+            return text, confidence
 
 
 def default_ocr_sensitivity():

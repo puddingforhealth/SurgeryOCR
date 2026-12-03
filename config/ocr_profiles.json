@@ -76,5 +76,15 @@
     "REFLUX": "0123456789",
     "CDE": "0123456789."
   },
-  "binary_sensitivity": "standard"
+  "binary_sensitivity": "standard",
+  "enhanced_stage_activation": {
+    "region1": [],
+    "region2": [],
+    "region3": [],
+    "region4": [1, 2, 15, 18, 19, 22, 25],
+    "region5": [1, 2, 15, 18, 19, 22, 25]
+  },
+  "enhanced_region_diff_thresholds": {
+    "region6": 0.002
+  }
 }

@@ -11,9 +11,9 @@ flowchart TD
     B --> C[Machine-specific stage analysis and ROI layout]
     C --> D{OCR profile}
     D -->|legacy| E[Original EasyOCR, triggers and cache]
-    D -->|enhanced: machine 1/2| F[Binary ROI and exact change/cache checks]
-    F --> G[Original CRAFT + selected direct-ROI recognizer]
-    G --> H[Conservative selection and review provenance]
+    D -->|enhanced: machine 1/2| F[Binary diff gate and exact RGB/binary cache]
+    F --> G["PP-OCRv6 Tiny RGB ONNX / TorchScript + 2D sub-box split"]
+    G --> H[Format gatekeeper, blank deactivate and review sidecar]
     D -->|enhanced: machine 3| I[Eight RGB-source field crops]
     I --> J[Batched Small numeric CTC]
     J --> K[Numeric / blank / invalid scalar]
@@ -23,16 +23,27 @@ flowchart TD
 
 ## Install and run
 
-Machine-1/2 bundles built with `--machine12-route single_numeric` use a version
-2 manifest with `"machine12_route": "single_numeric"`. Earlier readers reject
-the new manifest version, preventing accidental use of their dual-model route.
-With this setting a changed numeric region (1–6) goes straight to the fine-tuned
-recognizer. BSS uses the original recognizer once per recognition request, with
-the existing empty-result retry. This preserves BSS support while its textual
-states still lack a replacement evaluation. Both routes retain the event cache.
-Bundles without this setting use the original conservative selection policy.
-Pass `--ocr-bundle BUNDLE_DIR --ocr-profile enhanced` to test a bundle in
-isolation. Machine 3 routing is independent of this option.
+The shipped Machine-1/2 default bundle (`2026.12.02.onnx.1`) is built with
+`--machine12-route onnx_numeric` and uses a version 2 manifest with
+`"machine12_route": "onnx_numeric"` (`Machine12ONNXOCR`). Numeric regions 1–6 read
+source RGB crops through a compact 2.14 MB `PP-OCRv6_rec_tiny` model (`onnxruntime-cpu`
+on CPU, or `torchscript-cuda` when `machine12_torchscript` is packaged and
+`--ocr-device cuda` is selected) without loading EasyOCR's 79.3 MB CRAFT detector.
+Single-value crops run in one `(1, 3, 48, 320)` pass, while 2D multi-number setting
+panels in regions 1–5 (`28 36`, `30 35 32`, `350 700+ 600`) are clustered via
+`split_multi_value_boxes`, ordered strictly left-to-right by `(x_min, y_min)`, and
+decoded in a single `(k, 3, 48, 320)` batch. Earlier `"single_numeric"`
+(`2026.11.18.single.2`, `SingleNumericEasyOCR`) and `"conservative"`
+(`ConservativeEasyOCR`) bundles remain fully supported for comparison or rollback via
+`--ocr-bundle BUNDLE_DIR --ocr-profile enhanced`. Malformed transition strings and
+blank outputs on visibly populated panels are diverted to `ocr_review.jsonl` instead
+of polluting the value timeline, while visibly cleared panels emit `deactivate`
+events so stale values do not persist. Enhanced Machine 1/2 runs also latch the most
+recent `STAGE` banner (covering Phaco stages `Quad`, `Sculpt`, `Epi`, `Flip`, `Chop`,
+`PrePhaco` and `UltraChop`, with header-template fallback before the first banner)
+and apply a `0.002` binary diff threshold on compact `region6` crops. BSS (`region7`)
+lazily initializes the original recognizer only when requested, with the existing
+empty-result retry. Machine 3 routing is independent of this option.
 
 Use Python 3.11+ for the enhanced CPU backend and optional training environment.
 The existing legacy workflow retains its prior Python support. ONNX Runtime
@@ -223,7 +234,7 @@ All new tools accept `-h`/`--help`. Their other flags:
 
 | Tool | Flags |
 |---|---|
-| `build_ocr_bundle.py` | Required `--machine12-weights`, `--machine12-evidence`, `--machine3-fit`, `--output`, `--version`; optional `--torchscript`, `--scene-pretrained`, `--scene-dictionary` (last two required with TorchScript) |
+| `build_ocr_bundle.py` | Required `--machine12-weights`, `--machine12-evidence`, `--output`, `--version`, and one of `--machine3-fit` or `--machine3-bundle`; optional `--machine12-route conservative\|single_numeric\|onnx_numeric` (default `conservative`), `--machine12-fit-manifest`, `--machine12-best-pth`, `--machine12-architecture`, `--machine12-pretrained`, `--machine12-dictionary`, `--torchscript`, `--scene-pretrained`, `--scene-dictionary` |
 | `install_ocr_bundle.py` | `--source` required for installation; `--destination` defaults to local installed bundle; `--doctor` verifies without changing files |
 | `compare_pipeline_runs.py run` | Required `--plan`, `--output`; optional `--bundle`, `--device auto\|cpu\|cuda` (default auto), `--sensitivity standard\|exact` (default standard), `--reuse-complete` |
 | `compare_pipeline_runs.py report` | Required `--plan`, `--runs`, `--output`, `--machine12-data`, `--machine3-data` |
@@ -240,8 +251,11 @@ New/extended Python interfaces:
 | `numeric_summary_regions(machine_id)` / `scene_stage_changes(records, start_frame, end_frame)` | Map machine-3 IOP/ASP/VAC fields and carry observed values into stage summaries |
 | `load_bundle(path=None)` | Validate schema, contained paths and every artifact SHA-256 |
 | `resolve_ocr_profile(machine_id, profile="auto", bundle=None)` | Select explicit/automatic route |
+| `Machine12ONNXOCR(root, manifest, machine_id, device="cpu").recognize_region(image, region, allowlist=None, binary_mask=None)` | Default Machine 1/2 RGB ONNX/TorchScript recognizer with left-to-right 2D sub-box batching |
+| `SingleNumericEasyOCR(root, manifest, machine_id, device="cpu").recognize_region(image, region, allowlist=None)` | Previous EasyOCR single-recognizer adapter retained for rollback bundles |
 | `SceneNumericOCR(root, manifest, device="cpu").recognize_regions(crops)` | Batch field→BGR crops into decisions |
 | `ConservativeEasyOCR(root, manifest, machine_id, device="cpu").recognize_region(image, region, allowlist=None)` | Return selected text/confidence and retain decision provenance |
+| `paddle_crop_input(image)` / `split_multi_value_boxes(binary_image)` | Normalize Machine 1/2 RGB crops and cluster 2D multi-value panels left-to-right without CRAFT |
 | `scalar_valid(text, region)` | Validate observed scalar/blank without rewriting it |
 | `scene_input(bgr)` / `decode_scene(probabilities, characters)` | Production preprocessing and CTC decoding |
 | `analysis_rois(analysis_dir, fallback, machine_id, profiles_path=None)` | Resolve the saved/legacy display layout |

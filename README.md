@@ -290,18 +290,20 @@ grows as regions x templates x frames.
 
 ### Frontend compatibility
 
-For a machine-1/2 single-recognizer bundle, pass its directory with
+The installed default bundle (`2026.12.02.onnx.1`) uses `"machine12_route": "onnx_numeric"`
+(`Machine12ONNXOCR`), running a compact 2.14 MB `PP-OCRv6_rec_tiny` RGB recognizer
+on regions 1–6 (`ppocrv6-onnxruntime-cpu` on CPU, or `ppocrv6-torchscript-cuda` on GPU
+when packaged with `--torchscript`) with 2D connected-component left-to-right sub-box
+batching for multi-value setting panels (`28 36`, `30 35 32`, `350 700+ 600`) and lazy
+original-reader fallback only for `region7` (BSS). Earlier `"single_numeric"`
+(`easyocr-single-numeric`) and `"conservative"` bundles remain supported via
 `python run_pipeline.py --video VIDEO.mp4 --mode ram --ocr-profile enhanced --ocr-bundle BUNDLE_DIR`.
-Package these weights with `tools/build_ocr_bundle.py --machine12-route single_numeric`
-and the existing required build arguments. The default build route is `conservative`.
-The version 2 manifest setting `"machine12_route": "single_numeric"` selects the fine-tuned
-recognizer for regions 1–6 and the original reader for BSS. Each region uses one
-model. A blank may trigger the existing retry on a border-trimmed crop.
-The startup line and `run_stats.json` identify this backend as
-`easyocr-single-numeric`. This setting preserves the region JSONL and stage
-interval formats. Machine 3 uses its existing RGB model.
-See the [single-model training and confirmation results](docs/ocr-single-model-trial.md)
-for the trial bundle, remaining errors and comparison against the dual route.
+Package ONNX bundles with `tools/build_ocr_bundle.py --machine12-route onnx_numeric`
+(or `--machine12-route single_numeric` for EasyOCR single-recognizer bundles; the
+default build route is `conservative`). All routes preserve the region JSONL and stage
+interval formats. Machine 3 uses its dedicated RGB model.
+See the [single-model training and ONNX replacement results](docs/ocr-single-model-trial.md)
+for the trial bundle, ONNX replacement benchmark and rollback instructions.
 
 The January pipeline (`a05e1f0`) and October main (`91cf542`) both write
 `<region>_ocr_testing.jsonl` and `stage_analysis.json`. Readers should handle
@@ -629,9 +631,17 @@ Linux/macOS use `.venv-ocr-scene/bin/python` and retain strict shared-GPU checks
 
 ## Integrated old/new OCR pipelines
 
-The checked-in backend defaults to bundle `2026.11.18.single.2`. Machine 1/2 uses
-the fine-tuned recognizer for regions 1-6 and the original reader for BSS, one
-recognizer per region. Machine 3 uses the dedicated RGB recognizer.
+The checked-in backend defaults to bundle `2026.12.02.onnx.1` (`"machine12_route": "onnx_numeric"`).
+Machine 1/2 uses `Machine12ONNXOCR` (`PP-OCRv6_rec_tiny` RGB, 2.14 MB ONNX on CPU or
+TorchScript on CUDA) for numeric regions 1–6—reading direct RGB crops for single values
+and batched left-to-right 2D connected-component sub-boxes (`split_multi_value_boxes`)
+for multi-number setting panels in regions 1–5 without loading CRAFT—while lazily
+retaining the original reader only for `region7` (BSS). Previous `"single_numeric"`
+(`2026.11.18.single.2`) and `"conservative"` bundles remain compatible via `--ocr-bundle`.
+Enhanced Machine 1/2 runs also latch transient 5-second `STAGE` banners across
+ultrasound stages, apply a `0.002` diff trigger on compact `region6` crops, emit
+`deactivate` when a panel visibly clears, and divert malformed transition strings to
+`ocr_review.jsonl`. Machine 3 uses the dedicated RGB recognizer.
 See the [backend handoff and output contract](docs/backend-handoff.md).
 
 ```powershell

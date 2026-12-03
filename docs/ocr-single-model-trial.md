@@ -1,10 +1,15 @@
 # Single-recognizer trial for machines 1 and 2
 
 The trial bundle, version `2026.11.18.single.2`, uses one fine-tuned English
-gen2 recognizer on numeric regions 1 through 6. BSS (region 7) continues to use
-the original reader alone. Some real BSS panels display the word `Full`, which
-was excluded from the numerical labeling exercise. Blank reads retain the
-existing same-model border retry. This bundle is now the backend default. Machine 3 retains its existing weights.
+gen2 recognizer on numeric regions 1 through 6 (direct whole-ROI for single
+values, conditional CRAFT box splitting for 2D multi-number setting panels in
+regions 1–5, and CRAFT fallback when a bright `region6` CDE crop misses `X.XX`
+formatting). BSS (region 7) continues to use the original reader alone. Some real
+BSS panels display the word `Full`, which was excluded from the numerical labeling
+exercise. Blank reads retain the existing same-model border retry. This trial bundle has since been superseded as the shipped default by
+`2026.12.02.onnx.1` (`"machine12_route": "onnx_numeric"`), while remaining
+supported via `--ocr-bundle` for comparison and rollback. Machine 3 retains its
+existing weights.
 
 ## Collection and selection
 

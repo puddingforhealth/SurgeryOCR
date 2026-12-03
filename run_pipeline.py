@@ -87,6 +87,7 @@ def _initialize_machine_components(
     from utils.ocr_runtime import (
         resolve_ocr_profile,
         ConservativeEasyOCR,
+        Machine12ONNXOCR,
         SceneNumericOCR,
         SingleNumericEasyOCR,
     )
@@ -107,6 +108,9 @@ def _initialize_machine_components(
     )
     if device == "cuda" and not torch.cuda.is_available():
         raise RuntimeError("CUDA requested but unavailable")
+    region_diff_thresholds = None
+    latch_stage = False
+    emit_blank_deactivate = False
     if selected_profile == "legacy":
         char_sets_dict = profiles["legacy_char_sets"]
         if str(machine_id) == "3":
@@ -116,13 +120,32 @@ def _initialize_machine_components(
         if str(machine_id) == "3":
             runtime = SceneNumericOCR(bundle_root, bundle_manifest, device)
         else:
-            reader = (
-                SingleNumericEasyOCR
-                if bundle_manifest.get("machine12_route") == "single_numeric"
-                else ConservativeEasyOCR
-            )
-            runtime = reader(bundle_root, bundle_manifest, machine_id, device)
+            m12_route = bundle_manifest.get("machine12_route", "conservative")
+            if m12_route == "onnx_numeric":
+                runtime = Machine12ONNXOCR(
+                    bundle_root,
+                    bundle_manifest,
+                    machine_id,
+                    device,
+                    preload_bss=("region7" in roi_dict),
+                )
+            elif m12_route == "single_numeric":
+                runtime = SingleNumericEasyOCR(
+                    bundle_root, bundle_manifest, machine_id, device
+                )
+            else:
+                runtime = ConservativeEasyOCR(
+                    bundle_root, bundle_manifest, machine_id, device
+                )
             exact_regions = [f"region{i}" for i in range(1, 7)]
+            stage_activation_dict = profiles.get(
+                "enhanced_stage_activation", stage_activation_dict
+            )
+            region_diff_thresholds = profiles.get(
+                "enhanced_region_diff_thresholds", {"region6": 0.002}
+            )
+            latch_stage = True
+            emit_blank_deactivate = True
     print(
         f"OCR profile: {selected_profile}; machine {machine_id}; backend {getattr(runtime, 'provenance', {}).get('backend', 'original-easyocr')}; bundle {bundle_manifest['version'] if bundle_manifest else 'none'}"
     )
@@ -146,6 +169,9 @@ def _initialize_machine_components(
         scene_frame_size=strategy.get("source_dimensions")
         if runtime is not None and str(machine_id) == "3"
         else None,
+        region_diff_thresholds=region_diff_thresholds,
+        latch_stage=latch_stage,
+        emit_blank_deactivate=emit_blank_deactivate,
     )
     import hashlib
 
@@ -224,6 +250,62 @@ def _iter_cache_frames(
             print(f"⚠️ [Read Mode] Failed to read image: {img_path}")
             continue
         yield frame_idx, frame_bgr, 0.0
+
+
+def _prescan_machine_type(video_path: Path, detector: MachineDetector) -> Optional[int]:
+    """Quickly jump to sparse frames to confirm machine_id in ~0.2s without full-frame PNG spooling."""
+    if not detector.anchors or not video_path.is_file():
+        return None
+    probe_cap = cv2.VideoCapture(str(video_path))
+    if not probe_cap.isOpened():
+        probe_cap.release()
+        return None
+    try:
+        total = int(probe_cap.get(cv2.CAP_PROP_FRAME_COUNT))
+        needed = max(1, int(detector.consecutive_votes))
+        if total < needed:
+            return None
+        max_start = total - needed
+        fractions = [
+            0.0,
+            0.45,
+            0.55,
+            0.35,
+            0.65,
+            0.25,
+            0.75,
+            0.50,
+            0.40,
+            0.60,
+            0.30,
+            0.70,
+            0.20,
+            0.80,
+            0.15,
+            0.85,
+        ]
+        seen_starts = set()
+        for frac in fractions:
+            start_f = min(max_start, max(0, int(total * frac)))
+            if start_f in seen_starts:
+                continue
+            seen_starts.add(start_f)
+            detector.reset()
+            probe_cap.set(cv2.CAP_PROP_POS_FRAMES, start_f)
+            for step in range(needed):
+                ok, frm = probe_cap.read()
+                if not ok or frm is None:
+                    break
+                confirmed = detector.update(frm)
+                if confirmed is not None:
+                    detector.reset()
+                    return confirmed
+                if step == 0 and detector._streak == 0:
+                    break
+        detector.reset()
+        return None
+    finally:
+        probe_cap.release()
 
 
 def _collect_stage_matches(
@@ -311,6 +393,12 @@ def run_pipeline(
         video_name,
         machine_id_override,
     )
+    if machine_id is None and mode != "read":
+        prescanned = _prescan_machine_type(video_path, machine_detector)
+        if prescanned is not None:
+            machine_id = prescanned
+            update_video_machine_mapping(video_name, machine_id)
+            print(f"⚡ 快速預掃描確認機型: Type {machine_id}，跳過緩衝回溯。")
     if machine_id is not None:
         if machine_id_override is None:
             print(
@@ -394,12 +482,13 @@ def run_pipeline(
     ocr_seconds = 0.0
 
     try:
-        # 初始化 tqdm
+        # 初始化 tqdm（互動終端機每 0.5 秒更新，批次重導向 log 維持 30 秒節流）
+        interactive_tty = hasattr(sys.stderr, "isatty") and sys.stderr.isatty()
         pbar = tqdm(
             total=total_frames,
             desc=f"Processing frames ({video_name})",
-            mininterval=30.0,
-            maxinterval=60.0,
+            mininterval=0.5 if interactive_tty else 30.0,
+            maxinterval=2.0 if interactive_tty else 60.0,
         )
 
         # 解碼在背景執行緒進行，與主執行緒的階段分析 + OCR 重疊。

@@ -69,6 +69,9 @@ class OCRProcessor:
         gpu=None,
         scene_frame_size=None,
         exact_change_regions=None,
+        region_diff_thresholds: Optional[Dict[str, float]] = None,
+        latch_stage: bool = False,
+        emit_blank_deactivate: bool = False,
     ):
         """
         ocr_input:      "binary" 餵二值圖給 OCR（機型1/2，不透明面板）；
@@ -122,6 +125,11 @@ class OCRProcessor:
         self.review_results = []
         self.review_last_by_region = {}
         self.scene_frame_size = scene_frame_size
+        self.region_diff_thresholds = dict(region_diff_thresholds or {})
+        self.latch_stage = latch_stage
+        self.latched_stage_pattern = -1
+        self.emit_blank_deactivate = emit_blank_deactivate
+        self.last_rejected_bins: Dict[str, Optional[np.ndarray]] = {}
 
         # State containers
         self.prev_bins: Dict[str, Optional[np.ndarray]] = {}
@@ -162,8 +170,9 @@ class OCRProcessor:
                 self.last_text[region_name] = None
                 self.exact_cache_map[region_name] = OrderedDict()
                 self.exact_prediction_cache[region_name] = OrderedDict()
+                self.last_rejected_bins[region_name] = None
 
-    def _recognize(self, image, region, allowlist):
+    def _recognize(self, image, region, allowlist, binary_mask=None):
         cache = (
             self.exact_prediction_cache.get(region)
             if region in self.exact_cache_regions
@@ -188,7 +197,12 @@ class OCRProcessor:
             return text, confidence
         if hasattr(self.ocr_iface, "recognize_region"):
             self.ocr_iface.last_call_count = 1
-            result = self.ocr_iface.recognize_region(image, region, allowlist)
+            if getattr(self.ocr_iface, "accepts_binary_mask", False):
+                result = self.ocr_iface.recognize_region(
+                    image, region, allowlist, binary_mask=binary_mask
+                )
+            else:
+                result = self.ocr_iface.recognize_region(image, region, allowlist)
         else:
             result = self.ocr_iface.recognize(image, allowlist=allowlist)
         if cache is not None:
@@ -321,11 +335,17 @@ class OCRProcessor:
 
         new_results = {}  # { region_name: [result_dict, ...] }
 
-        current_stage_pattern = -1
+        observed_stage = -1
         if stage_result and "STAGE" in stage_result:
-            current_stage_pattern = stage_result["STAGE"].get("pattern_id", -1)
-            if current_stage_pattern is None:
-                current_stage_pattern = -1
+            pid = stage_result["STAGE"].get("pattern_id", -1)
+            if pid is not None:
+                observed_stage = pid
+        if self.latch_stage:
+            if observed_stage != -1:
+                self.latched_stage_pattern = observed_stage
+            current_stage_pattern = self.latched_stage_pattern
+        else:
+            current_stage_pattern = observed_stage
 
         for region_name, coords in roi_config.items():
             # Removed per-frame initialize_region call
@@ -349,6 +369,7 @@ class OCRProcessor:
                 self.stats[region_name]["change_count"] += 1
                 # 顯示消失後重置，值重新出現時（即使相同）會記一筆新事件
                 self.last_text[region_name] = None
+                self.last_rejected_bins[region_name] = None
                 # if region_name not in new_results: new_results[region_name] = []
                 # new_results[region_name].append(deact_res)
 
@@ -374,13 +395,19 @@ class OCRProcessor:
                 change = True
             else:
                 diff = calculate_average_binary_diff(prev_bin, curr_bin)
+                region_thresh = self.region_diff_thresholds.get(
+                    region_name, self.diff_threshold
+                )
                 change = (
                     diff > 0
                     if region_name in self.exact_change_regions
-                    else diff >= self.diff_threshold
+                    else diff >= region_thresh
                 )
             if region_name in self.exact_cache_regions and prev_active is False:
                 change = True
+            rejected_bin = self.last_rejected_bins.get(region_name)
+            if rejected_bin is not None and np.array_equal(curr_bin, rejected_bin):
+                change = False
 
             # Update State
             self.prev_bins[region_name] = curr_bin
@@ -410,11 +437,16 @@ class OCRProcessor:
                 # OCR Logic
                 custom_allowlist = self.char_sets_dict.get(region_name)
                 is_multi_digit = not is_single_digit(curr_bin)
+                use_rgb_crop = (
+                    getattr(self.ocr_iface, "uses_rgb_crop", False)
+                    and region_name != "region7"
+                )
+                cache_img = roi_bgr if use_rgb_crop else curr_bin
 
                 found_res = None
 
                 if is_multi_digit and region_name in self.exact_cache_regions:
-                    key = hashlib.sha256(curr_bin.tobytes()).digest()
+                    key = hashlib.sha256(cache_img.tobytes()).digest()
                     group_index = self.exact_cache_map[region_name].get(key)
                     if group_index is not None:
                         groups = self.multi_digit_groups[region_name]
@@ -431,6 +463,7 @@ class OCRProcessor:
                         else:
                             groups[-1]["matched_frames"].append(frame_idx)
                         self.last_text[region_name] = group["ocr_text"]
+                        self.last_rejected_bins[region_name] = None
                         from_cache = True
                 elif is_multi_digit:
                     for cached_bin, group_index in self.cache_map[region_name]:
@@ -439,6 +472,7 @@ class OCRProcessor:
                             group = self.multi_digit_groups[region_name][group_index]
                             group["matched_frames"].append(frame_idx)
                             self.last_text[region_name] = group["ocr_text"]
+                            self.last_rejected_bins[region_name] = None
                             from_cache = True
                             break
 
@@ -446,13 +480,15 @@ class OCRProcessor:
                     # 開頭負號偵測：'-' 常被 OCR 誤讀成 '1'，先從輸入裁掉、事後補回
                     minus_prefix = ""
                     cut_x = 0
-                    if region_name in self.leading_minus_regions:
+                    if not use_rgb_crop and region_name in self.leading_minus_regions:
                         has_minus, cut_x = _detect_leading_minus(curr_bin)
                         if has_minus:
                             minus_prefix = "-"
 
-                    # OCR 輸入依策略選擇：binary（機型1/2）或 gray（機型3 半透明面板）
-                    if self.ocr_input == "gray":
+                    # OCR 輸入依策略選擇：RGB 原圖（純 ONNX 機型1/2）、binary（舊機型1/2）或 gray（機型3 半透明面板）
+                    if use_rgb_crop:
+                        ocr_img = roi_bgr
+                    elif self.ocr_input == "gray":
                         ocr_img = cv2.cvtColor(roi_bgr, cv2.COLOR_BGR2GRAY)
                     else:
                         ocr_img = curr_bin
@@ -474,7 +510,10 @@ class OCRProcessor:
 
                     # 優化：直接傳入 numpy array，省去 PIL 轉換
                     ocr_result, conf = self._recognize(
-                        ocr_img, region_name, custom_allowlist
+                        ocr_img,
+                        region_name,
+                        custom_allowlist,
+                        binary_mask=curr_bin,
                     )
                     ocr_calls += getattr(self.ocr_iface, "last_call_count", 1)
 
@@ -482,6 +521,9 @@ class OCRProcessor:
                         not ocr_result
                         and self.ocr_input != "gray"
                         and not getattr(self.ocr_iface, "handles_retries", False)
+                        and not getattr(self.ocr_iface, "last_decision", {}).get(
+                            "needs_review", False
+                        )
                     ):
                         trimmed = trim_black_borders(curr_bin, max_border=1)
                         if trimmed.size > 0 and trimmed.shape != curr_bin.shape:
@@ -498,9 +540,55 @@ class OCRProcessor:
                         )
                     decision = getattr(self.ocr_iface, "last_decision", {})
                     if decision.get("needs_review"):
-                        self.review_results.append(
-                            {"region": region_name, "frame": frame_idx, **decision}
-                        )
+                        prev_rev = self.review_last_by_region.get(region_name)
+                        if (
+                            "raw_text" in decision
+                            and prev_rev is not None
+                            and prev_rev.get("raw_text") == decision.get("raw_text")
+                            and prev_rev.get("end_frame") == frame_idx - 1
+                        ):
+                            prev_rev["end_frame"] = frame_idx
+                        else:
+                            row = {
+                                "region": region_name,
+                                "frame": frame_idx,
+                                **(
+                                    {"end_frame": frame_idx}
+                                    if "raw_text" in decision
+                                    else {}
+                                ),
+                                **decision,
+                            }
+                            self.review_results.append(row)
+                            self.review_last_by_region[region_name] = row
+                    else:
+                        self.review_last_by_region[region_name] = None
+
+                    rejected_transition = not ocr_result and decision.get("reason") in {
+                        "invalid_format",
+                        "blank_on_nonempty_panel",
+                    }
+                    if rejected_transition:
+                        self.prev_bins[region_name] = prev_bin
+                        self.last_rejected_bins[region_name] = curr_bin
+                    elif not ocr_result:
+                        self.last_rejected_bins[region_name] = None
+                        if (
+                            self.emit_blank_deactivate
+                            and self.last_text.get(region_name) is not None
+                        ):
+                            deact_res = {
+                                "type": "deactivate",
+                                "frame": frame_idx,
+                                "ocr_text": "(Deactivated)",
+                                "confidence": 1.0,
+                                "setting": False,
+                            }
+                            self.single_digit_results[region_name].append(deact_res)
+                            self.last_text[region_name] = None
+                            found_res = deact_res
+                    else:
+                        self.last_rejected_bins[region_name] = None
 
                     if is_multi_digit:
                         if ocr_result:
@@ -513,7 +601,7 @@ class OCRProcessor:
                                 # 值未變（只是像素被背景擾動）：併入前一筆，不產生新紀錄
                                 groups[-1]["matched_frames"].append(frame_idx)
                                 self._cache_result(
-                                    region_name, curr_bin, len(groups) - 1
+                                    region_name, cache_img, len(groups) - 1
                                 )
                             else:
                                 new_group = {
@@ -526,7 +614,7 @@ class OCRProcessor:
                                 }
                                 groups.append(new_group)
                                 self._cache_result(
-                                    region_name, curr_bin, len(groups) - 1
+                                    region_name, cache_img, len(groups) - 1
                                 )
                                 found_res = new_group
                             self.last_text[region_name] = ocr_result
@@ -553,7 +641,11 @@ class OCRProcessor:
 
                 if found_res:
                     decision = getattr(self.ocr_iface, "last_decision", {})
-                    if decision and not from_cache:
+                    if (
+                        decision
+                        and not from_cache
+                        and found_res.get("type") != "deactivate"
+                    ):
                         found_res.update(
                             {
                                 "ocr_source": decision.get("source"),
@@ -589,7 +681,16 @@ class OCRProcessor:
         if not active_stages:
             return True
 
-        return current_stage_pattern in active_stages
+        if current_stage_pattern in active_stages:
+            return True
+        if self.latch_stage and current_stage_pattern == -1:
+            return _has_verified_active_header(
+                frame_bgr,
+                region_name,
+                self.roi_header_dict,
+                template_dir=str(self.header_template_dir),
+            )
+        return False
 
     def save_results(self, save_dir: Path):
         """Dump all accumulated results to jsonl files"""
@@ -734,6 +835,40 @@ def _is_active_header(
 
     diff_ratio = calculate_average_binary_diff(cached_header, current_header)
     return diff_ratio < diff_threshold
+
+
+def _has_verified_active_header(
+    frame: np.ndarray | None,
+    region_name: str,
+    roi_header_dict: Dict[str, List[int]] | None,
+    diff_threshold: float = 0.2,
+    template_dir: Optional[str] = None,
+) -> bool:
+    """Return True only when an explicit header box and template exist and match."""
+    if frame is None or not roi_header_dict or region_name not in roi_header_dict:
+        return False
+    header_coords = roi_header_dict[region_name]
+    if len(header_coords) != 4:
+        return False
+    cached_header = _load_header_template(region_name, template_dir)
+    if cached_header is None:
+        return False
+    x1, y1, x2, y2 = header_coords
+    h, w = frame.shape[:2]
+    x1, y1 = max(0, x1), max(0, y1)
+    x2, y2 = min(w, x2), min(h, y2)
+    if x1 >= x2 or y1 >= y2:
+        return False
+    try:
+        header_roi_bgr = frame[y1:y2, x1:x2]
+        if header_roi_bgr.size == 0:
+            return False
+        current_header = binarize(header_roi_bgr)
+    except Exception:
+        return False
+    if cached_header.shape != current_header.shape:
+        return False
+    return calculate_average_binary_diff(cached_header, current_header) < diff_threshold
 
 
 def _active_in_stage(

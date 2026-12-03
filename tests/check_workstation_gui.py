@@ -119,6 +119,14 @@ class WorkstationGuiTests(unittest.TestCase):
         self.assertGreater(self.app.current_display_image.width(), 1)
         self.assertIn("review.avi", self.app.lbl_video_path.cget("text"))
 
+    def test_reload_drops_ocr_fields_absent_from_next_video(self):
+        results = self.load_fixture()
+        self.assertTrue(self.app.ocr_data_cache["region1"])
+        (results / "region1_ocr_testing.jsonl").unlink()
+        self.app._open_video(str(self.folder / "review.avi"))
+        self.assertNotIn("region1", self.app.ocr_cache)
+        self.assertNotIn("region1", self.app.ocr_data_cache)
+
     def test_transport_buttons_goto_and_keyboard_step_preserve_frame_navigation(self):
         self.load_fixture()
         self.app.goto_var.set(12)

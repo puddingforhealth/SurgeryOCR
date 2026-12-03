@@ -2244,6 +2244,8 @@ class VideoAnnotator(tk.Frame):
 
     def _preload_ocr_data(self):
         """Preload numeric records for every field in the selected machine layout."""
+        self.ocr_cache.clear()
+        self.ocr_data_cache.clear()
         try:
             if not self.video_file_path:
                 return
