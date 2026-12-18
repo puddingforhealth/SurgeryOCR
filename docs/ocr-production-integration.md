@@ -23,7 +23,7 @@ flowchart TD
 
 ## Install and run
 
-The shipped Machine-1/2 default bundle (`2026.12.02.onnx.1`) is built with
+The shipped Machine-1/2 default bundle (`2026.12.17.onnx.1`, the `2026.12.02.onnx.1` recognizer retrained as described in [ocr-weakness-retraining.md](ocr-weakness-retraining.md) and packaged with `--machine12-downscale area`) is built with
 `--machine12-route onnx_numeric` and uses a version 2 manifest with
 `"machine12_route": "onnx_numeric"` (`Machine12ONNXOCR`). Numeric regions 1–6 read
 source RGB crops through a compact 2.14 MB `PP-OCRv6_rec_tiny` model (`onnxruntime-cpu`
@@ -234,7 +234,7 @@ All new tools accept `-h`/`--help`. Their other flags:
 
 | Tool | Flags |
 |---|---|
-| `build_ocr_bundle.py` | Required `--machine12-weights`, `--machine12-evidence`, `--output`, `--version`, and one of `--machine3-fit` or `--machine3-bundle`; optional `--machine12-route conservative\|single_numeric\|onnx_numeric` (default `conservative`), `--machine12-fit-manifest`, `--machine12-best-pth`, `--machine12-architecture`, `--machine12-pretrained`, `--machine12-dictionary`, `--torchscript`, `--scene-pretrained`, `--scene-dictionary` |
+| `build_ocr_bundle.py` | Required `--machine12-weights`, `--machine12-evidence`, `--output`, `--version`, and one of `--machine3-fit` or `--machine3-bundle`; optional `--machine12-route conservative\|single_numeric\|onnx_numeric` (default `conservative`), `--machine12-downscale cubic\|area` (default `cubic`; `onnx_numeric` only, recorded as `machine12_downscale` and applied by `paddle_crop_input`), `--machine12-fit-manifest`, `--machine12-best-pth`, `--machine12-architecture`, `--machine12-pretrained`, `--machine12-dictionary`, `--torchscript`, `--scene-pretrained`, `--scene-dictionary` |
 | `install_ocr_bundle.py` | `--source` required for installation; `--destination` defaults to local installed bundle; `--doctor` verifies without changing files |
 | `compare_pipeline_runs.py run` | Required `--plan`, `--output`; optional `--bundle`, `--device auto\|cpu\|cuda` (default auto), `--sensitivity standard\|exact` (default standard), `--reuse-complete` |
 | `compare_pipeline_runs.py report` | Required `--plan`, `--runs`, `--output`, `--machine12-data`, `--machine3-data` |
@@ -255,7 +255,7 @@ New/extended Python interfaces:
 | `SingleNumericEasyOCR(root, manifest, machine_id, device="cpu").recognize_region(image, region, allowlist=None)` | Previous EasyOCR single-recognizer adapter retained for rollback bundles |
 | `SceneNumericOCR(root, manifest, device="cpu").recognize_regions(crops)` | Batch field→BGR crops into decisions |
 | `ConservativeEasyOCR(root, manifest, machine_id, device="cpu").recognize_region(image, region, allowlist=None)` | Return selected text/confidence and retain decision provenance |
-| `paddle_crop_input(image)` / `split_multi_value_boxes(binary_image)` | Normalize Machine 1/2 RGB crops and cluster 2D multi-value panels left-to-right without CRAFT |
+| `paddle_crop_input(image, height=48, width=320, downscale="cubic")` / `split_multi_value_boxes(binary_image)` | Normalize Machine 1/2 RGB crops and cluster 2D multi-value panels left-to-right without CRAFT |
 | `scalar_valid(text, region)` | Validate observed scalar/blank without rewriting it |
 | `scene_input(bgr)` / `decode_scene(probabilities, characters)` | Production preprocessing and CTC decoding |
 | `analysis_rois(analysis_dir, fallback, machine_id, profiles_path=None)` | Resolve the saved/legacy display layout |

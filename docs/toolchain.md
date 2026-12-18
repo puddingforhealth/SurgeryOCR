@@ -48,6 +48,7 @@ Everything the pipeline needs, where it lives, and which step uses it.
 | `torch`, `torchvision`, `easyocr` | OCR (CRAFT detector + recognizer). EasyOCR downloads its `en` weights to `~/.EasyOCR` on first run, so the machine needs outbound internet once | pip | `scripts/setup.*`; on Linux torch comes from the pytorch.org index matching the driver's CUDA version (or `$TORCH_INDEX_URL`) | `surgery_analysis_process.py` |
 | `h5py`, `tqdm`, `scikit-learn`, `matplotlib` | frame cache, progress, tooling, GUI | pip | `scripts/setup.*` | `extract_roi_images.py`, `video_annotator_gui.py` |
 | `psutil` (pinned 5.9.8) | CPU load sampling for idle-time jobs | pip | `scripts/setup.*` | `tools/backfill_regions.py --when-idle` |
+| Claude Code CLI (`claude`) | transcribes contact sheets of doubtful OCR crops; the account is whichever profile `--claude-config-dir` names | on PATH | https://code.claude.com/docs/en/setup, then `claude auth login` inside that profile. Optional: only needed for `label` | `tools/ocr_weakness.py label` |
 | CRNN weights | fallback simple OCR model | `models/OCR_interface/simpleocr/*.pth` (tracked in git) | `git clone` | `models/OCR_interface` |
 | Pattern / header templates | stage and header matching | `data/roi_img_caches/` (tracked in git) | `git clone` | `stage_pattern_analysis.py` |
 | Google Cloud SDK (`gcloud`) | move videos and results through GCS | on PATH, or `tools/google-cloud-sdk/` (gitignored) | `scripts/setup.sh` downloads it on Linux; `winget install Google.CloudSDK` on Windows | `tools/cloud_videos.py` |

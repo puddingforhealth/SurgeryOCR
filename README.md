@@ -290,7 +290,7 @@ grows as regions x templates x frames.
 
 ### Frontend compatibility
 
-The installed default bundle (`2026.12.02.onnx.1`) uses `"machine12_route": "onnx_numeric"`
+The installed default bundle (`2026.12.17.onnx.1`) uses `"machine12_route": "onnx_numeric"`
 (`Machine12ONNXOCR`), running a compact 2.14 MB `PP-OCRv6_rec_tiny` RGB recognizer
 on regions 1–6 (`ppocrv6-onnxruntime-cpu` on CPU, or `ppocrv6-torchscript-cuda` on GPU
 when packaged with `--torchscript`) with 2D connected-component left-to-right sub-box
@@ -629,9 +629,31 @@ Use `-h`/`--help` on either tool; the linked workflow documents every flag,
 dataset field, helper signature, output and limitation. CPU mode is the default;
 Linux/macOS use `.venv-ocr-scene/bin/python` and retain strict shared-GPU checks.
 
+## Finding and fixing OCR weak points
+
+When analysed videos show a Machine 1/2 reading error, `tools/ocr_weakness.py`
+collects the doubtful crops, has them transcribed, retrains the recognizer and
+compares bundles on videos held out from training:
+
+```powershell
+python tools/ocr_weakness.py harvest --work build/ocr-weakness --videos build/ocr-weakness/videos.json --alt-bundle PREVIOUS_BUNDLE
+python tools/ocr_weakness.py sheets --work build/ocr-weakness --round r5 --limit 2000
+python tools/ocr_weakness.py label --work build/ocr-weakness --round r5 --claude-config-dir PATH_TO_CLAUDE_PROFILE
+python tools/ocr_weakness.py dataset --work build/ocr-weakness
+.venv-ocr-scene\Scripts\python tools/ocr_weakness.py train --work build/ocr-weakness --output build/ocr-weakness/fit --init CURRENT_BEST.pth
+python tools/ocr_weakness.py accept --work build/ocr-weakness --bundle installed=models/trained_ocr --bundle candidate=BUNDLE_DIR --output build/ocr-weakness/acceptance.json
+python tools/ocr_weakness.py whole-video --work build/ocr-weakness --videos build/ocr-weakness/videos.json --vid w007 --bundle installed=models/trained_ocr --bundle candidate=BUNDLE_DIR --output build/ocr-weakness/whole-video.json
+```
+
+`accept` prints `correct/total` per split and machine/region for each bundle;
+a candidate is worth installing when it beats the installed bundle on the
+`test/...` rows without losing any `val/...` row. Every flag, the sampling and
+labelling rules and what each check does not cover are in
+[docs/ocr-weakness-retraining.md](docs/ocr-weakness-retraining.md).
+
 ## Integrated old/new OCR pipelines
 
-The checked-in backend defaults to bundle `2026.12.02.onnx.1` (`"machine12_route": "onnx_numeric"`).
+The checked-in backend defaults to bundle `2026.12.17.onnx.1` (`"machine12_route": "onnx_numeric"`). It is the `2026.12.02.onnx.1` recognizer retrained on reviewed weak-point crops with area-averaged shrinking (`"machine12_downscale": "area"`; see [docs/ocr-weakness-retraining.md](docs/ocr-weakness-retraining.md)); git tag `ocr-baseline-2026.12.02.onnx.1` marks the previous default.
 Machine 1/2 uses `Machine12ONNXOCR` (`PP-OCRv6_rec_tiny` RGB, 2.14 MB ONNX on CPU or
 TorchScript on CUDA) for numeric regions 1–6—reading direct RGB crops for single values
 and batched left-to-right 2D connected-component sub-boxes (`split_multi_value_boxes`)

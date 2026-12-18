@@ -94,9 +94,8 @@ def final_linear(model):
     return head.fc2 if hasattr(head, "fc2") else head.fc
 
 
-def load_scene_model(architecture, weights, dictionary):
-    """Transfer pretrained numeric classifier rows as well as the RGB backbone."""
-    import torch
+def build_scene_model(architecture):
+    """Recognizer with the numeric head and freshly initialised weights."""
     import yaml
     import rapidocr
     from rapidocr.inference_engine.pytorch.networks.architectures.base_model import (
@@ -113,7 +112,14 @@ def load_scene_model(architecture, weights, dictionary):
         raise ValueError("Unsupported RGB recognizer architecture")
     config = copy.deepcopy(configs[architecture])
     config["Head"]["out_channels_list"]["CTCLabelDecode"] = len(CHARACTERS) + 1
-    model = BaseModel(config)
+    return BaseModel(config)
+
+
+def load_scene_model(architecture, weights, dictionary):
+    """Transfer pretrained numeric classifier rows as well as the RGB backbone."""
+    import torch
+
+    model = build_scene_model(architecture)
     state = torch.load(weights, map_location="cpu", weights_only=True)
     source_characters = Path(dictionary).read_text(encoding="utf-8").splitlines() + [
         " "

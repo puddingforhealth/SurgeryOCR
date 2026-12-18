@@ -1060,6 +1060,7 @@ class BundleTests(unittest.TestCase):
         runtime = Machine12ONNXOCR.__new__(Machine12ONNXOCR)
         runtime.lock = threading.RLock()
         runtime.characters = chars
+        runtime.downscale = "cubic"
         runtime.model = None
         runtime._bss_reader = None
         runtime.device = "cpu"
@@ -1199,6 +1200,111 @@ class BundleTests(unittest.TestCase):
             self.assertEqual(loaded["machine12_route"], "onnx_numeric")
             self.assertIn("machine12_onnx", loaded["artifacts"])
             self.assertNotIn("machine12", loaded["artifacts"])
+
+    def test_area_downscale_keeps_thin_strokes_stable_and_leaves_upscaling_alone(self):
+        def stroke_peak_spread(mode):
+            peaks = []
+            for row in range(10, 65):
+                crop = np.zeros((75, 196, 3), dtype=np.uint8)
+                crop[row, 20:170] = 255
+                peaks.append(
+                    float(paddle_crop_input(crop, downscale=mode)[0, :, 40].max())
+                )
+            return max(peaks) - min(peaks)
+
+        self.assertLess(stroke_peak_spread("area"), stroke_peak_spread("cubic") / 2)
+        small = np.random.default_rng(0).integers(0, 255, (30, 60, 3), dtype=np.uint8)
+        np.testing.assert_array_equal(
+            paddle_crop_input(small), paddle_crop_input(small, downscale="area")
+        )
+        tall = np.random.default_rng(1).integers(0, 255, (75, 196, 3), dtype=np.uint8)
+        np.testing.assert_array_equal(
+            paddle_crop_input(tall), paddle_crop_input(tall, downscale="cubic")
+        )
+        self.assertFalse(
+            np.array_equal(
+                paddle_crop_input(tall), paddle_crop_input(tall, downscale="area")
+            )
+        )
+
+    def test_machine12_downscale_travels_from_build_tool_to_recognizer_input(self):
+        from tools import build_ocr_bundle
+
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            m3_src = root / "m3_bundle"
+            m3_src.mkdir()
+            (m3_src / "m3.onnx").write_bytes(b"m3-onnx")
+            sha = file_sha256(m3_src / "m3.onnx")
+            (m3_src / "manifest.json").write_text(
+                json.dumps(
+                    {
+                        "schema_version": 2,
+                        "version": "prev",
+                        "scene_characters": "+-0123456789. ",
+                        "machine12_route": "onnx_numeric",
+                        "artifacts": {
+                            "machine12_onnx": {"file": "m3.onnx", "sha256": sha},
+                            "machine3_onnx": {"file": "m3.onnx", "sha256": sha},
+                        },
+                    }
+                ),
+                encoding="utf-8",
+            )
+            (root / "tiny.onnx").write_bytes(b"m12-onnx")
+            (root / "evidence.json").write_text("{}", encoding="utf-8")
+            build_ocr_bundle.main(
+                [
+                    "--machine12-weights",
+                    str(root / "tiny.onnx"),
+                    "--machine12-route",
+                    "onnx_numeric",
+                    "--machine12-downscale",
+                    "area",
+                    "--machine12-evidence",
+                    str(root / "evidence.json"),
+                    "--machine3-bundle",
+                    str(m3_src),
+                    "--version",
+                    "test.onnx.2",
+                    "--output",
+                    str(root / "built"),
+                ]
+            )
+            _, _, built = resolve_ocr_profile(1, "enhanced", root / "built")
+            self.assertEqual(built["machine12_downscale"], "area")
+            _, _, previous = resolve_ocr_profile(1, "enhanced", m3_src)
+            self.assertNotIn("machine12_downscale", previous)
+            broken = json.loads((m3_src / "manifest.json").read_text(encoding="utf-8"))
+            broken["machine12_downscale"] = "nearest"
+            (m3_src / "manifest.json").write_text(json.dumps(broken), encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, "machine12_downscale"):
+                resolve_ocr_profile(1, "enhanced", m3_src)
+
+        runtime = Machine12ONNXOCR.__new__(Machine12ONNXOCR)
+        runtime.lock = threading.RLock()
+        runtime.characters = "+-0123456789. "
+        runtime.model = None
+        runtime.inference_batches = 0
+        runtime.input_name = "x"
+        fed = []
+
+        def fake_run(_outs, feed):
+            fed.append(feed["x"])
+            probs = np.zeros((1, 12, 15), dtype=np.float32)
+            probs[:, :, 0] = 0.99
+            return [probs]
+
+        runtime.session = SimpleNamespace(run=fake_run)
+        crop = np.random.default_rng(2).integers(0, 255, (75, 196, 3), dtype=np.uint8)
+        mask = np.zeros((75, 196), dtype=np.uint8)
+        mask[20:55, 60:130] = 255
+        for mode in ("cubic", "area"):
+            runtime.downscale = mode
+            runtime.recognize_region(crop, "region6", binary_mask=mask)
+            np.testing.assert_array_equal(
+                fed[-1][0], paddle_crop_input(crop, downscale=mode)
+            )
 
     def test_prescan_machine_type_and_dark_bss_short_circuit(self):
         import run_pipeline as pipeline

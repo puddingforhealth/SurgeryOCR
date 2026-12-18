@@ -38,6 +38,12 @@ def main(argv=None):
         choices=["conservative", "single_numeric", "onnx_numeric"],
         default="conservative",
     )
+    parser.add_argument(
+        "--machine12-downscale",
+        choices=["cubic", "area"],
+        default="cubic",
+        help="Interpolation for shrinking onnx_numeric crops; must match how the recognizer was trained",
+    )
     parser.add_argument("--machine12-evidence", type=Path, required=True)
     parser.add_argument("--machine12-fit-manifest", type=Path)
     parser.add_argument("--machine12-best-pth", type=Path)
@@ -180,6 +186,12 @@ def main(argv=None):
         )
     if args.machine12_route in {"single_numeric", "onnx_numeric"}:
         manifest.update(schema_version=2, machine12_route=args.machine12_route)
+    if args.machine12_downscale != "cubic":
+        if args.machine12_route != "onnx_numeric":
+            parser.error(
+                "--machine12-downscale applies to --machine12-route onnx_numeric"
+            )
+        manifest["machine12_downscale"] = args.machine12_downscale
     (args.output / "manifest.json").write_text(
         json.dumps(manifest, indent=2) + "\n", encoding="utf-8"
     )

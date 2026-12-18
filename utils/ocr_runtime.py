@@ -56,6 +56,8 @@ def load_bundle(path=None):
         raise ValueError("Unsupported machine12_route in OCR bundle")
     if version == 1 and data.get("machine12_route", "conservative") != "conservative":
         raise ValueError("Unsupported machine12_route in OCR bundle")
+    if data.get("machine12_downscale", "cubic") not in {"cubic", "area"}:
+        raise ValueError("Unsupported machine12_downscale in OCR bundle")
     for name, entry in data["artifacts"].items():
         if name not in {
             "machine12",
@@ -164,6 +166,7 @@ class SceneNumericOCR:
         entry = manifest["artifacts"]["machine3_onnx"]
         runtime_entry = entry
         self.characters = manifest["scene_characters"]
+        self.downscale = manifest.get("machine12_downscale", "cubic")
         self.engine = "onnxruntime-cpu"
         self.model = None
         self.inference_batches = 0
@@ -478,7 +481,7 @@ class SingleNumericEasyOCR(ConservativeEasyOCR):
                 self.reader.skip_detector = False
 
 
-def paddle_crop_input(image, height=48, width=320):
+def paddle_crop_input(image, height=48, width=320, downscale="cubic"):
     """Normalize a BGR or grayscale crop into a (3, 48, 320) float32 tensor."""
     import math
 
@@ -489,8 +492,13 @@ def paddle_crop_input(image, height=48, width=320):
     if h <= 0 or w <= 0:
         return np.zeros((3, height, width), dtype=np.float32)
     resized_w = max(1, min(width, math.ceil(height * w / h)))
+    # Cubic subsampling drops one-pixel strokes when a tall crop shrinks, which
+    # turned VAC 110 into 10; area averaging keeps them.
+    shrink_by_area = downscale == "area" and h > height
     resized = cv2.resize(
-        bgr, (resized_w, height), interpolation=cv2.INTER_CUBIC
+        bgr,
+        (resized_w, height),
+        interpolation=cv2.INTER_AREA if shrink_by_area else cv2.INTER_CUBIC,
     ).astype(np.float32)
     resized = resized.transpose(2, 0, 1) / 127.5 - 1.0
     out = np.zeros((3, height, width), dtype=np.float32)
@@ -589,6 +597,7 @@ class Machine12ONNXOCR:
         self.machine_id = machine_id
         self.device = device
         self.characters = manifest["scene_characters"]
+        self.downscale = manifest.get("machine12_downscale", "cubic")
         self.engine = "onnxruntime-cpu"
         self.model = None
         self.session = None
@@ -643,6 +652,7 @@ class Machine12ONNXOCR:
             "bundle_version": manifest["version"],
             "weights_sha256": runtime_entry["sha256"],
             "onnx_sha256": entry["sha256"],
+            "downscale": self.downscale,
             "device": device,
         }
 
@@ -723,7 +733,7 @@ class Machine12ONNXOCR:
                 boxes = split_multi_value_boxes(bmask)
                 batch = np.stack(
                     [
-                        paddle_crop_input(image[y1:y2, x1:x2])
+                        paddle_crop_input(image[y1:y2, x1:x2], downscale=self.downscale)
                         for (x1, y1, x2, y2) in boxes
                     ],
                     axis=0,
@@ -740,7 +750,7 @@ class Machine12ONNXOCR:
                 text = " ".join(tokens)
                 confidence = float(np.mean(confs)) if confs else 0.0
             else:
-                batch = paddle_crop_input(image)[None, ...]
+                batch = paddle_crop_input(image, downscale=self.downscale)[None, ...]
                 self.last_call_count = 1
                 probs = self._forward_batch(batch)[0]
                 text, confidence = decode_scene(probs, self.characters)
